@@ -238,9 +238,19 @@ describe('updateOrder', () => {
     });
 
     it('allows a customer to update their own order', async () => {
-      await updateOrder(orderId, { status: 'shipped' }, 'customer', ownerId);
+      calculateDiscount.mockReturnValue(12.55);
+      calculateTax.mockReturnValue(9.04);
 
-      expect(Order.update).toHaveBeenCalledWith(orderId, { status: 'shipped' });
+      await updateOrder(orderId, { shipping_state: 'NY' }, 'customer', ownerId);
+
+      // subtotal 125.50 − discount 12.55 = 112.95 taxable; + tax 9.04 = 121.99
+      expect(calculateTax).toHaveBeenCalledWith(112.95, 'NY');
+      expect(Order.update).toHaveBeenCalledWith(orderId, {
+        shipping_state: 'NY',
+        discount: 12.55,
+        tax: 9.04,
+        total: 121.99,
+      });
     });
 
     it.each(['admin', 'manager'])('allows a %s to update any order', async (role) => {
@@ -267,6 +277,7 @@ describe('updateOrder', () => {
       ['status', 123],
       ['status', null],
       ['shipping_state', 5],
+      ['shipping_state', null],
       ['shipping_state', { code: 'NY' }],
     ])('throws "Invalid field type" naming %s when given %p', async (field, value) => {
       await expect(
@@ -348,7 +359,7 @@ describe('updateOrder', () => {
       );
     });
 
-    it.each(['completed', 'cancelled', 'paid'])(
+    it.each(['completed', 'cancelled', 'paid', 'shipped', 'refunded'])(
       'does not recalculate amounts when the current status is %s',
       async (lockedStatus) => {
         Order.findById.mockResolvedValue(makeOrder({ status: lockedStatus }));
@@ -387,6 +398,226 @@ describe('updateOrder', () => {
       expect(calculateDiscount).not.toHaveBeenCalled();
       expect(calculateTax).not.toHaveBeenCalled();
       expect(Order.update).toHaveBeenCalledWith(orderId, { status: 'shipped' });
+    });
+  });
+
+  // ── Shipping state normalisation & validation ─────────────────────────────
+
+  describe('shipping state validation', () => {
+    it('uppercases shipping_state before storing it and using it for tax', async () => {
+      calculateDiscount.mockReturnValue(12.55);
+      calculateTax.mockReturnValue(9.04);
+
+      await updateOrder(orderId, { shipping_state: 'ny' }, 'admin', 1);
+
+      // subtotal 125.50 − discount 12.55 = 112.95 taxable; + tax 9.04 = 121.99
+      expect(calculateTax).toHaveBeenCalledWith(112.95, 'NY');
+      expect(Order.update).toHaveBeenCalledWith(orderId, {
+        shipping_state: 'NY',
+        discount: 12.55,
+        tax: 9.04,
+        total: 121.99,
+      });
+    });
+
+    it('treats a lowercase value equal to the current state as unchanged', async () => {
+      await updateOrder(orderId, { shipping_state: 'ca' }, 'admin', 1);
+
+      expect(Order.update).toHaveBeenCalledWith(orderId, {});
+      expect(calculateTax).not.toHaveBeenCalled();
+    });
+
+    it('rejects a stored invalid state sent back unchanged (value check runs before the unchanged-field check)', async () => {
+      Order.findById.mockResolvedValue(makeOrder({ shipping_state: 'ZZ' }));
+
+      await expect(
+        updateOrder(orderId, { shipping_state: 'ZZ' }, 'admin', 1)
+      ).rejects.toThrow('Invalid shipping state');
+      expect(Order.update).not.toHaveBeenCalled();
+    });
+
+    it('normalises a stored lowercase valid state sent back as-is: writes the uppercase code', async () => {
+      Order.findById.mockResolvedValue(makeOrder({ shipping_state: 'ca' }));
+
+      await updateOrder(orderId, { shipping_state: 'ca' }, 'admin', 1);
+
+      // 'CA' differs from the stored 'ca', so it is written and amounts recalculated
+      expect(calculateTax).toHaveBeenCalledWith(125.5, 'CA');
+      expect(Order.update).toHaveBeenCalledWith(orderId, {
+        shipping_state: 'CA',
+        discount: 0,
+        tax: 0,
+        total: 125.5,
+      });
+    });
+
+    it.each(['ZZ', 'DEFAULT', 'default', '', 'New York'])(
+      'throws "Invalid shipping state" for %p',
+      async (shippingState) => {
+        await expect(
+          updateOrder(orderId, { shipping_state: shippingState }, 'admin', 1)
+        ).rejects.toThrow('Invalid shipping state');
+        expect(Order.update).not.toHaveBeenCalled();
+      }
+    );
+  });
+
+  // ── Status validation & customer status changes ───────────────────────────
+
+  describe('status validation', () => {
+    it.each(['pending', 'paid', 'shipped', 'completed', 'cancelled'])(
+      'lets an admin set status to %s',
+      async (status) => {
+        Order.findById.mockResolvedValue(makeOrder({ status: 'draft-for-test' }));
+
+        await updateOrder(orderId, { status }, 'admin', 1);
+
+        expect(Order.update).toHaveBeenCalledWith(orderId, { status });
+      }
+    );
+
+    it('rejects "refunded" sent back on an already-refunded order (value check runs before the unchanged-field check)', async () => {
+      Order.findById.mockResolvedValue(makeOrder({ status: 'refunded' }));
+
+      await expect(
+        updateOrder(orderId, { status: 'refunded' }, 'admin', 1)
+      ).rejects.toThrow('Invalid status');
+      expect(Order.update).not.toHaveBeenCalled();
+    });
+
+    it.each(['refunded', 'archived', 'PENDING', ''])(
+      'throws "Invalid status" for %p',
+      async (status) => {
+        await expect(
+          updateOrder(orderId, { status }, 'admin', 1)
+        ).rejects.toThrow('Invalid status');
+        expect(Order.update).not.toHaveBeenCalled();
+      }
+    );
+  });
+
+  describe('customer status changes', () => {
+    it('allows a customer to cancel their own pending order', async () => {
+      await updateOrder(orderId, { status: 'cancelled' }, 'customer', ownerId);
+
+      expect(Order.update).toHaveBeenCalledWith(orderId, { status: 'cancelled' });
+    });
+
+    it('lets a customer cancel and change shipping state in one request (amounts recalculated: current status is pending)', async () => {
+      calculateDiscount.mockReturnValue(12.55);
+      calculateTax.mockReturnValue(9.04);
+
+      await updateOrder(
+        orderId,
+        { status: 'cancelled', shipping_state: 'NY' },
+        'customer',
+        ownerId
+      );
+
+      expect(calculateTax).toHaveBeenCalledWith(112.95, 'NY');
+      expect(Order.update).toHaveBeenCalledWith(orderId, {
+        status: 'cancelled',
+        shipping_state: 'NY',
+        discount: 12.55,
+        tax: 9.04,
+        total: 121.99,
+      });
+    });
+
+    it('lets a customer change shipping state on a locked (shipped) order without recalculating amounts', async () => {
+      Order.findById.mockResolvedValue(makeOrder({ status: 'shipped' }));
+
+      await updateOrder(orderId, { shipping_state: 'ny' }, 'customer', ownerId);
+
+      expect(calculateDiscount).not.toHaveBeenCalled();
+      expect(calculateTax).not.toHaveBeenCalled();
+      expect(Order.update).toHaveBeenCalledWith(orderId, { shipping_state: 'NY' });
+    });
+
+    it.each([
+      ['pending', 'shipped'],
+      ['pending', 'paid'],
+      ['pending', 'completed'],
+      ['paid', 'cancelled'],
+      ['shipped', 'cancelled'],
+      ['cancelled', 'pending'],
+    ])(
+      'throws "Status change not allowed" when a customer moves %s → %s',
+      async (currentStatus, requestedStatus) => {
+        Order.findById.mockResolvedValue(makeOrder({ status: currentStatus }));
+
+        await expect(
+          updateOrder(orderId, { status: requestedStatus }, 'customer', ownerId)
+        ).rejects.toThrow('Status change not allowed');
+        expect(Order.update).not.toHaveBeenCalled();
+      }
+    );
+
+    it('lets a customer resend the current status without error (no-op)', async () => {
+      Order.findById.mockResolvedValue(makeOrder({ status: 'shipped' }));
+
+      await updateOrder(orderId, { status: 'shipped' }, 'customer', ownerId);
+
+      expect(Order.update).toHaveBeenCalledWith(orderId, {});
+    });
+
+    it.each(['admin', 'manager'])('lets a %s make a status change customers may not (paid → shipped)', async (role) => {
+      Order.findById.mockResolvedValue(makeOrder({ status: 'paid' }));
+
+      await updateOrder(orderId, { status: 'shipped' }, role, 99);
+
+      expect(Order.update).toHaveBeenCalledWith(orderId, { status: 'shipped' });
+    });
+  });
+
+  // ── Validation order ──────────────────────────────────────────────────────
+  // Spec order: not found → access → field type → shipping state value
+  // → status value → customer status rule. Each test targets one pair of
+  // adjacent checks and would get a different error if that pair were swapped.
+
+  describe('validation order', () => {
+    it('reports "Order not found" before the access check for a customer', async () => {
+      Order.findById.mockResolvedValue(null);
+
+      await expect(
+        updateOrder(orderId, { status: 'cancelled' }, 'customer', ownerId + 1)
+      ).rejects.toThrow('Order not found');
+      expect(Order.update).not.toHaveBeenCalled();
+    });
+
+    it('reports "Access denied" before the field type check for a non-owner customer', async () => {
+      await expect(
+        updateOrder(orderId, { status: 'refunded', shipping_state: 5 }, 'customer', ownerId + 1)
+      ).rejects.toThrow('Access denied');
+      expect(Order.update).not.toHaveBeenCalled();
+    });
+
+    it('reports "Invalid field type" before value checks', async () => {
+      await expect(
+        updateOrder(orderId, { status: 'archived', shipping_state: 5 }, 'admin', 1)
+      ).rejects.toThrow('Invalid field type: shipping_state');
+      expect(Order.update).not.toHaveBeenCalled();
+    });
+
+    it('reports "Invalid shipping state" before "Invalid status" when both are invalid', async () => {
+      await expect(
+        updateOrder(orderId, { status: 'archived', shipping_state: 'ZZ' }, 'admin', 1)
+      ).rejects.toThrow('Invalid shipping state');
+      expect(Order.update).not.toHaveBeenCalled();
+    });
+
+    it('gives the owning customer "Invalid status" (400), not "Status change not allowed", for refunded', async () => {
+      await expect(
+        updateOrder(orderId, { status: 'refunded' }, 'customer', ownerId)
+      ).rejects.toThrow('Invalid status');
+      expect(Order.update).not.toHaveBeenCalled();
+    });
+
+    it('gives the owning customer "Invalid shipping state" before the status-change rule', async () => {
+      await expect(
+        updateOrder(orderId, { status: 'shipped', shipping_state: 'ZZ' }, 'customer', ownerId)
+      ).rejects.toThrow('Invalid shipping state');
+      expect(Order.update).not.toHaveBeenCalled();
     });
   });
 });

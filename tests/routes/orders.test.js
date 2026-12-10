@@ -106,6 +106,9 @@ describe('PATCH /api/orders/:id', () => {
       ['Access denied', 403],
       ['Invalid field type: status', 400],
       ['Invalid field type: shipping_state', 400],
+      ['Invalid shipping state', 400],
+      ['Invalid status', 400],
+      ['Status change not allowed', 403],
     ])('maps "%s" to %i', async (message, expectedStatus) => {
       updateOrder.mockRejectedValue(new Error(message));
 

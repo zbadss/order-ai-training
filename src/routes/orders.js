@@ -113,14 +113,19 @@ router.post("/", authenticate("orders:write"), async (req, res, next) => {
  * PATCH /api/orders/:id
  * Update an order's status and/or shipping state via orderService.updateOrder.
  * Changing the shipping state recalculates discount, tax and total unless the
- * order is completed, cancelled or paid, or has no items.
+ * order is completed, cancelled, paid, shipped or refunded, or has no items.
  *
  * Body: { status?: string, shipping_state?: string }
+ *   - shipping_state is uppercased and must be a known tax-rate state code.
+ *   - status must be one of pending, paid, shipped, completed, cancelled.
+ *   - customers may only change status from pending to cancelled.
  *
  * Responses:
  *   200 - { message: "Order updated successfully", order }
- *   400 - empty body, or a non-string status/shipping_state ("Invalid field type: <field>")
- *   403 - a customer updating an order that is not theirs
+ *   400 - empty body, a non-string status/shipping_state ("Invalid field type: <field>"),
+ *         "Invalid shipping state" or "Invalid status"
+ *   403 - a customer updating an order that is not theirs ("Access denied"),
+ *         or making a disallowed status change ("Status change not allowed")
  *   404 - order not found
  *   500 - any other error (e.g. "Order owner not found"), via the global error handler
  */
@@ -145,10 +150,14 @@ router.patch("/:id", authenticate("orders:write"), async (req, res, next) => {
     if (errorMessage === "Order not found") {
       return res.status(404).json({ error: errorMessage });
     }
-    if (errorMessage === "Access denied") {
+    if (errorMessage === "Access denied" || errorMessage === "Status change not allowed") {
       return res.status(403).json({ error: errorMessage });
     }
-    if (errorMessage.startsWith("Invalid field type")) {
+    if (
+      errorMessage.startsWith("Invalid field type") ||
+      errorMessage === "Invalid shipping state" ||
+      errorMessage === "Invalid status"
+    ) {
       return res.status(400).json({ error: errorMessage });
     }
     next(err);
