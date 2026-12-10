@@ -1,0 +1,7 @@
+## What Claude got wrong and how you caught it
+
+I couldn't find many places where Claude got things wrong, but I did find one. Claude flagged a mismatch in SPEC.md, saying it states that sending back a stored lowercase state like "ca" returns a 400, while the code uppercases it to "CA", returns 200, and saves it. However, that line in SPEC.md had already been changed before the agent check ran, so the flag was outdated. A likely cause is that the agent read an older version of the file. I pointed it to the staged diff, but I'm not sure I re-staged my latest changes before the check, so it may have been reviewing a stale copy.
+
+## Single-agent vs. orchestra call
+
+As for single-agent vs. orchestra, I used an orchestra because some of my tasks don’t depend on each other, specifically SPECS checking and tests auditing. Since neither task needed the other’s output, the orchestra could run them at the same time, so the total time was set by the longest job instead of the sum of both. Each agent also focused only on its own job with a clean context, free from the details of the other task, which means fewer mistakes and more reliable results than one agent carrying everything in a single long conversation. A single agent would have had to handle the two jobs one after the other and keep both sets of details in memory at once, which slows the work down and makes it easier to mix things up.
